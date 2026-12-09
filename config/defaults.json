@@ -1,0 +1,28 @@
+{
+  "corridor_id": "line_s1_east",
+  "feature_dim": 4,
+  "micro_batch_size": 8,
+  "default_rule": {
+    "rule_epoch": 1,
+    "nominal_kv": 25.0,
+    "min_std_floor": 1e-6,
+    "surge_temp": 1.5,
+    "clamp_sigma": 6.0,
+    "lr": 0.04,
+    "weight_decay": 0.002,
+    "clip_norm": 4.0,
+    "decay_rate": 0.985,
+    "max_kv_deviation": 4.5,
+    "max_surge_ratio": 12.0,
+    "outlier_attenuation": 0.25,
+    "min_active_ratio": 0.1
+  },
+  "http": {
+    "host": "0.0.0.0",
+    "port": 8000
+  },
+  "bench": {
+    "default_items": 800,
+    "default_batch_size": 16
+  }
+}

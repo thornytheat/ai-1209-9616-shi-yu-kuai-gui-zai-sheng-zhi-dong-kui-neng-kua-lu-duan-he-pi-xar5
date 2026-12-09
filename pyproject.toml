@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "suburban_regen_replay"
+version = "0.1.0"
+description = "Deterministic cross-section regenerative braking energy aggregation and replay for suburban express rail"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start-directory = "tests"
+pattern = "test_*.py"
