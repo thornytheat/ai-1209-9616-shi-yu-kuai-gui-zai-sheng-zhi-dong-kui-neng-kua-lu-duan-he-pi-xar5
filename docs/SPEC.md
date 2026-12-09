@@ -31,6 +31,11 @@
 - `GET /routes`: Returns JSON list of supported routes and HTTP methods.
 - `GET /api/v1/corridors/<corridor_id>/state`: Returns current active rule epoch, lock revision, absorber weights, bias, and ledger counts.
 - `POST /api/v1/corridors/<corridor_id>/batches`: Submits a braking telemetry batch with `idempotency_key`, `expected_lock_rev`, `rule_epoch`, `cutoff_ts`, and `pulses`.
+- `POST /api/v1/corridors/<corridor_id>/rounds/<round_id>/batches`: Stages one split batch of an evaluation round (`batch_id`, `idempotency_key`, `rule_epoch`, `cutoff_ts`, `expected_batches`, `pulses`). Staged batches never touch posted totals; when the final expected batch arrives (in any arrival order) the round seals and is posted atomically with weights and energy identical to a single whole-batch evaluation.
+- `GET /api/v1/corridors/<corridor_id>/rounds/<round_id>`: Returns round lifecycle status (`OPEN`, `SEALED`, `FINALIZED`), staged/expected batch counts, and covered sections.
+- `POST /api/v1/corridors/<corridor_id>/rounds/<round_id>/finalize`: Idempotently drives a sealed round to finalization; safe to retry after interruption.
+- `POST /api/v1/recovery/rounds`: Re-drives sealed-but-unfinalized rounds after a crash. Open (partially staged) rounds stay staged and invisible to the ledger, which always reflects the last fully finalized round.
+- `POST /api/v1/handover/signoff-scope`: Adjudicates which supply zones may be signed off at shift handover. Accepts `zones`, `weight_sharing_groups`, `section_rounds` (or `corridor_round_refs`), and optional `target_round`; a zone is signable only when every section in its weight-sharing closure is finalized on one uniform version.
 - `POST /api/v1/corridors/<corridor_id>/rules/rollback`: Rolls back active `rule_epoch` to `target_epoch` under `expected_lock_rev` and isolates stale accumulators.
 - `POST /api/v1/corridors/<corridor_id>/shards/retract`: Retracts a committed shard by `shard_id` under `expected_lock_rev` and reconciles corridor weights.
 - `POST /api/v1/replay/parity`: Runs multi-topology parity verification across single, micro-batch, full-batch, shuffled, and multi-shard modes.

@@ -35,7 +35,8 @@ Zero third-party dependencies: built strictly on the Python 3.11 standard librar
 - `src/suburban_regen_replay/regen_energy_sum`: Fixed-memory high-precision cross-section energy and gradient reducer with order invariance and shard retraction.
 - `src/suburban_regen_replay/catenary_step_accum`: Energy-absorption predictor gradient accumulation, norm clipping, schedule decay, and epoch-scoped accumulator isolation.
 - `src/suburban_regen_replay/surge_rail_gate`: Pantograph bounce surge attenuation, causal timestamp verification, and stale rule-epoch gating.
-- `src/suburban_regen_replay/rail_ckpt_wal`: SQLite WAL persistence for traction rules, optimistic locking (`BEGIN IMMEDIATE`), idempotency keys, late-shard retraction, and version rollback.
+- `src/suburban_regen_replay/rail_ckpt_wal`: SQLite WAL persistence for traction rules, optimistic locking (`BEGIN IMMEDIATE`), idempotency keys, split-batch evaluation-round staging and atomic finalization, late-shard retraction, and version rollback.
+- `src/suburban_regen_replay/handover_signoff`: Shift-handover signable-scope adjudication over weight-sharing section closures.
 - `src/suburban_regen_replay/regen_replay_bench`: Multi-topology parity verifier (single, micro-batch, full-batch, shuffled, multi-shard, padded) and `tracemalloc` linear-memory probe.
 - `src/suburban_regen_replay/coordinator.py`, `http_api.py`, `cli.py`: End-to-end orchestration, standard-library HTTP service, and CLI entrypoint.
 

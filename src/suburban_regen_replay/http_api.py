@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from suburban_regen_replay.coast_slot_mask.contracts import TractionScaleRule
 from suburban_regen_replay.catenary_step_accum.contracts import StepScheduleConfig
+from suburban_regen_replay.handover_signoff.contracts import SectionRoundStatus, SupplyZone
 from suburban_regen_replay.rail_ckpt_wal.contracts import (
     IdempotencyConflictError,
     OptimisticLockError,
@@ -24,8 +25,13 @@ SUPPORTED_ROUTES = [
     {"method": "GET", "path": "/routes"},
     {"method": "GET", "path": "/api/v1/corridors/<corridor_id>/state"},
     {"method": "POST", "path": "/api/v1/corridors/<corridor_id>/batches"},
+    {"method": "POST", "path": "/api/v1/corridors/<corridor_id>/rounds/<round_id>/batches"},
+    {"method": "GET", "path": "/api/v1/corridors/<corridor_id>/rounds/<round_id>"},
+    {"method": "POST", "path": "/api/v1/corridors/<corridor_id>/rounds/<round_id>/finalize"},
     {"method": "POST", "path": "/api/v1/corridors/<corridor_id>/rules/rollback"},
     {"method": "POST", "path": "/api/v1/corridors/<corridor_id>/shards/retract"},
+    {"method": "POST", "path": "/api/v1/handover/signoff-scope"},
+    {"method": "POST", "path": "/api/v1/recovery/rounds"},
     {"method": "POST", "path": "/api/v1/replay/parity"},
 ]
 
@@ -80,6 +86,124 @@ def dispatch_request(
         except VersionFenceError as exc:
             return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "version_fence", "detail": str(exc)}
         except (KeyError, ValueError, TypeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+    if (
+        method == "POST"
+        and len(parts) == 7
+        and parts[:3] == ["api", "v1", "corridors"]
+        and parts[4] == "rounds"
+        and parts[6] == "batches"
+    ):
+        corridor_id, round_id = parts[3], parts[5]
+        try:
+            feature_dim = int(payload.get("feature_dim", 4))
+            pulses = parse_pulse_payloads(payload.get("pulses", []))
+            result = coordinator.submit_eval_batch(
+                corridor_id=corridor_id,
+                round_id=round_id,
+                batch_id=str(payload["batch_id"]),
+                pulses=pulses,
+                idempotency_key=str(payload["idempotency_key"]),
+                rule_epoch=int(payload["rule_epoch"]),
+                cutoff_ts=int(payload["cutoff_ts"]),
+                expected_batches=int(payload["expected_batches"]),
+                micro_batch_size=int(payload.get("micro_batch_size", 8)),
+                feature_dim=feature_dim,
+            )
+            return HTTPStatus.OK, result
+        except (OptimisticLockError, IdempotencyConflictError) as exc:
+            return HTTPStatus.CONFLICT, {"error": "concurrency_conflict", "detail": str(exc)}
+        except VersionFenceError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "version_fence", "detail": str(exc)}
+        except (KeyError, ValueError, TypeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+    if (
+        method == "GET"
+        and len(parts) == 6
+        and parts[:3] == ["api", "v1", "corridors"]
+        and parts[4] == "rounds"
+    ):
+        corridor_id, round_id = parts[3], parts[5]
+        try:
+            return HTTPStatus.OK, coordinator.get_eval_round_status(corridor_id, round_id)
+        except KeyError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": "round_not_found", "detail": str(exc)}
+
+    if (
+        method == "POST"
+        and len(parts) == 7
+        and parts[:3] == ["api", "v1", "corridors"]
+        and parts[4] == "rounds"
+        and parts[6] == "finalize"
+    ):
+        corridor_id, round_id = parts[3], parts[5]
+        try:
+            result = coordinator.finalize_eval_round(
+                corridor_id=corridor_id,
+                round_id=round_id,
+                micro_batch_size=int(payload.get("micro_batch_size", 8)),
+            )
+            return HTTPStatus.OK, result
+        except (OptimisticLockError, IdempotencyConflictError) as exc:
+            return HTTPStatus.CONFLICT, {"error": "concurrency_conflict", "detail": str(exc)}
+        except VersionFenceError as exc:
+            return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "version_fence", "detail": str(exc)}
+        except KeyError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": "round_not_found", "detail": str(exc)}
+        except (ValueError, TypeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+    if method == "POST" and path == "/api/v1/recovery/rounds":
+        try:
+            corridor_id = payload.get("corridor_id")
+            result = coordinator.recover_pending_rounds(
+                corridor_id=str(corridor_id) if corridor_id is not None else None,
+                micro_batch_size=int(payload.get("micro_batch_size", 8)),
+            )
+            return HTTPStatus.OK, result
+        except (ValueError, TypeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
+
+    if method == "POST" and path == "/api/v1/handover/signoff-scope":
+        try:
+            zones = [
+                SupplyZone(zone_id=str(item["zone_id"]), section_ids=tuple(str(s) for s in item["section_ids"]))
+                for item in payload.get("zones", [])
+            ]
+            groups = [
+                tuple(str(section) for section in group)
+                for group in payload.get("weight_sharing_groups", [])
+            ]
+            section_rounds = {
+                str(item["section_id"]): SectionRoundStatus(
+                    section_id=str(item["section_id"]),
+                    round_id=str(item["round_id"]),
+                    rule_epoch=int(item["rule_epoch"]),
+                    finalized=bool(item["finalized"]),
+                )
+                for item in payload.get("section_rounds", [])
+            }
+            corridor_refs = []
+            for ref in payload.get("corridor_round_refs", []):
+                if isinstance(ref, dict):
+                    corridor_refs.append((str(ref["corridor_id"]), str(ref["round_id"])))
+                else:
+                    corridor_id_ref, round_id_ref = ref
+                    corridor_refs.append((str(corridor_id_ref), str(round_id_ref)))
+            target_round = payload.get("target_round")
+            result = coordinator.adjudicate_handover_scope(
+                zones=zones,
+                weight_sharing_groups=groups,
+                section_rounds=section_rounds,
+                corridor_round_refs=corridor_refs,
+                target_round=str(target_round) if target_round is not None else None,
+            )
+            return HTTPStatus.OK, result
+        except KeyError as exc:
+            return HTTPStatus.NOT_FOUND, {"error": "not_found", "detail": str(exc)}
+        except (ValueError, TypeError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
 
     if (

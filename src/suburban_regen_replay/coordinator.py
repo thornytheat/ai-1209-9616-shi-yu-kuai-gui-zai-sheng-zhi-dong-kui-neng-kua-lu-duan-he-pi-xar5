@@ -1,7 +1,8 @@
 """End-to-end coordinator linking intake, scaling, reduction, gating, and WAL."""
 
 from pathlib import Path
-from typing import Any, Sequence
+import threading
+from typing import Any, Mapping, Sequence
 
 from suburban_regen_replay.catenary_step_accum.contracts import AbsorberModelState, StepScheduleConfig
 from suburban_regen_replay.catenary_step_accum.service import (
@@ -10,12 +11,15 @@ from suburban_regen_replay.catenary_step_accum.service import (
     init_absorber_state,
     reset_state_for_epoch,
 )
-from suburban_regen_replay.coast_slot_mask.contracts import TractionScaleRule
+from suburban_regen_replay.coast_slot_mask.contracts import CatenaryMoments, TractionScaleRule
 from suburban_regen_replay.coast_slot_mask.service import (
     fit_catenary_moments,
+    merge_catenary_moments,
     normalize_surge_distribution,
     scale_pulse_batch,
 )
+from suburban_regen_replay.handover_signoff.contracts import SectionRoundStatus, SupplyZone
+from suburban_regen_replay.handover_signoff.service import adjudicate_signable_scope
 from suburban_regen_replay.rail_ckpt_wal.contracts import (
     CorridorCheckpoint,
     OptimisticLockError,
@@ -30,7 +34,11 @@ from suburban_regen_replay.regen_replay_bench.service import (
 from suburban_regen_replay.surge_rail_gate.contracts import SurgeGatePolicy
 from suburban_regen_replay.surge_rail_gate.service import apply_surge_attenuation, evaluate_surge_gate
 from suburban_regen_replay.traction_line_feed.contracts import BrakingPulse
-from suburban_regen_replay.traction_line_feed.service import ingest_and_slice_corridor
+from suburban_regen_replay.traction_line_feed.service import (
+    filter_causal_and_order,
+    ingest_and_slice_corridor,
+    parse_pulse_payloads,
+)
 
 
 class CorridorReplayCoordinator:
@@ -39,10 +47,17 @@ class CorridorReplayCoordinator:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.store = RailCheckpointStore(db_path=db_path)
         self._states: dict[str, AbsorberModelState] = {}
+        self._round_locks: dict[str, threading.Lock] = {}
+        self._round_locks_guard = threading.Lock()
 
     def close(self) -> None:
         """Close backing SQLite WAL store."""
         self.store.close()
+
+    def _round_lock(self, corridor_id: str) -> threading.Lock:
+        """Return the per-corridor finalization lock, creating it on demand."""
+        with self._round_locks_guard:
+            return self._round_locks.setdefault(corridor_id, threading.Lock())
 
     def _rule_to_scale(self, rule: TractionRuleSnapshot) -> TractionScaleRule:
         return TractionScaleRule(rule.rule_epoch, rule.nominal_kv, rule.min_std_floor, rule.surge_temp, rule.clamp_sigma)
@@ -127,6 +142,226 @@ class CorridorReplayCoordinator:
             "outliers_attenuated": total_outliers, "net_energy_kwh": float(updated.net_energy_dec),
             "step_index": updated.step_index, "weights": list(updated.weights), "bias": updated.bias, "loss_mse": receipt.loss_mse,
         }
+
+    def submit_eval_batch(
+        self,
+        corridor_id: str,
+        round_id: str,
+        batch_id: str,
+        pulses: Sequence[BrakingPulse],
+        idempotency_key: str,
+        rule_epoch: int,
+        cutoff_ts: int,
+        expected_batches: int,
+        micro_batch_size: int = 8,
+        feature_dim: int = 4,
+    ) -> dict[str, Any]:
+        """Stage one split batch of an evaluation round and finalize when sealed.
+
+        Staged batches never touch posted totals, so an interrupted round leaves
+        the ledger at the last finalized round. Once every expected batch has
+        arrived (in any order), the round is posted atomically with weights and
+        energy identical to a single whole-batch evaluation of the round.
+        """
+        self.ensure_corridor(corridor_id=corridor_id, feature_dim=feature_dim)
+        active_rule = self.store.get_active_rule(corridor_id)
+        if int(rule_epoch) != int(active_rule.rule_epoch):
+            raise VersionFenceError(f"Batch epoch {rule_epoch} rejected by active epoch {active_rule.rule_epoch}")
+
+        payloads = [pulse.to_dict() for pulse in pulses]
+        receipt = self.store.stage_round_batch(
+            corridor_id=corridor_id, round_id=round_id, batch_id=batch_id,
+            idempotency_key=idempotency_key, rule_epoch=int(rule_epoch), cutoff_ts=int(cutoff_ts),
+            expected_batches=int(expected_batches), pulses_payload=payloads,
+        )
+        result: dict[str, Any] = {
+            "corridor_id": corridor_id, "round_id": round_id, "batch_id": receipt.batch_id,
+            "staged_batches": receipt.staged_batches, "expected_batches": receipt.expected_batches,
+            "round_status": receipt.round_status, "deduplicated": receipt.deduplicated,
+            "finalized": False,
+        }
+        if receipt.round_sealed:
+            finalized = self.finalize_eval_round(corridor_id, round_id, micro_batch_size=micro_batch_size)
+            result.update(finalized)
+        return result
+
+    def finalize_eval_round(
+        self,
+        corridor_id: str,
+        round_id: str,
+        micro_batch_size: int = 8,
+    ) -> dict[str, Any]:
+        """Finalize a sealed round atomically; idempotent and safe to retry."""
+        with self._round_lock(corridor_id):
+            status = self.store.get_eval_round_status(corridor_id, round_id)
+            if status.status == "FINALIZED":
+                ckpt = self.store.get_checkpoint(corridor_id)
+                return {
+                    "round_status": "FINALIZED", "finalized": True, "finalize_deduplicated": True,
+                    "lock_rev": status.lock_rev, "rule_epoch": status.rule_epoch,
+                    "step_index": ckpt.step_index, "weights": list(ckpt.weights), "bias": ckpt.bias,
+                    "net_energy_kwh": float(ckpt.net_energy_dec), "sections": list(status.sections),
+                }
+            if status.status != "SEALED":
+                return {
+                    "round_status": status.status, "finalized": False,
+                    "staged_batches": status.staged_batches, "expected_batches": status.expected_batches,
+                }
+
+            ckpt = self.store.get_checkpoint(corridor_id)
+            active_rule = self.store.get_active_rule(corridor_id)
+            step_cfg = self._rule_to_step(active_rule, ckpt.feature_dim)
+            scale_rule = self._rule_to_scale(active_rule)
+            gate_policy = self._rule_to_gate(active_rule, cutoff_ts=status.cutoff_ts)
+
+            merged_moments: CatenaryMoments | None = None
+            sections: set[str] = set()
+            audit_totals = {"total_raw": 0, "active_kept": 0, "coast_masked": 0, "sentinel_masked": 0, "pad_masked": 0, "future_fenced": 0}
+            after: str | None = None
+            while True:
+                batch = self.store.fetch_staged_round_batch(corridor_id, round_id, after_batch_id=after)
+                if batch is None:
+                    break
+                after = str(batch["batch_id"])
+                pulses = parse_pulse_payloads(batch["pulses"])
+                ordered, audit = filter_causal_and_order(
+                    pulses, corridor_id, active_rule.rule_epoch, status.cutoff_ts, ckpt.feature_dim
+                )
+                audit_totals["total_raw"] += audit.total_raw
+                audit_totals["active_kept"] += audit.active_kept
+                audit_totals["coast_masked"] += audit.coast_masked
+                audit_totals["sentinel_masked"] += audit.sentinel_masked
+                audit_totals["pad_masked"] += audit.pad_masked
+                audit_totals["future_fenced"] += audit.future_fenced
+                sections.update(pulse.section_id for pulse in ordered)
+                batch_moments = fit_catenary_moments(ordered, scale_rule, ckpt.feature_dim)
+                merged_moments = (
+                    batch_moments if merged_moments is None
+                    else merge_catenary_moments(merged_moments, batch_moments, scale_rule.min_std_floor)
+                )
+            if merged_moments is None:
+                merged_moments = fit_catenary_moments([], scale_rule, ckpt.feature_dim)
+
+            state = init_absorber_state(step_cfg, ckpt.weights, ckpt.bias, ckpt.step_index)
+            total_outliers = 0
+            after = None
+            while True:
+                batch = self.store.fetch_staged_round_batch(corridor_id, round_id, after_batch_id=after)
+                if batch is None:
+                    break
+                after = str(batch["batch_id"])
+                pulses = parse_pulse_payloads(batch["pulses"])
+                envelopes, _ = ingest_and_slice_corridor(
+                    pulses, corridor_id, active_rule.rule_epoch, status.cutoff_ts,
+                    batch_size=micro_batch_size, feature_dim=ckpt.feature_dim,
+                )
+                for env in envelopes:
+                    scaled = scale_pulse_batch(env.pulses, moments=merged_moments, rule=scale_rule)
+                    verdict = evaluate_surge_gate(env.pulses, scaled, gate_policy, env.rule_epoch, model_state=state)
+                    if verdict.quarantined or not verdict.accepted:
+                        raise VersionFenceError(verdict.reason)
+                    total_outliers += verdict.outlier_count
+                    state = accumulate_micro_slice(
+                        state, apply_surge_attenuation(scaled, gate_policy, verdict), slice_id=env.slice_id
+                    )
+
+            shard_snap = state.accum_shard
+            next_state, receipt = apply_accumulated_step(state, step_cfg)
+            fin = self.store.finalize_eval_round(
+                corridor_id=corridor_id, round_id=round_id, expected_lock_rev=ckpt.lock_rev,
+                rule_epoch=active_rule.rule_epoch, next_weights=next_state.weights, next_bias=next_state.bias,
+                next_step=next_state.step_index, active_delta=shard_snap.active_count,
+                energy_delta_dec=shard_snap.energy_sum_dec, shard_payload=shard_snap.to_dict(),
+                sections=sorted(sections),
+            )
+            self._states[corridor_id] = next_state
+            updated = self.store.get_checkpoint(corridor_id)
+            return {
+                "round_status": "FINALIZED", "finalized": True,
+                "finalize_deduplicated": fin.deduplicated, "lock_rev": fin.lock_rev,
+                "rule_epoch": updated.active_epoch, "step_index": updated.step_index,
+                "round_active_count": shard_snap.active_count, "active_count": updated.active_count,
+                "round_energy_kwh": float(shard_snap.energy_sum_dec),
+                "net_energy_kwh": float(updated.net_energy_dec),
+                "weights": list(updated.weights), "bias": updated.bias, "loss_mse": receipt.loss_mse,
+                "sections": sorted(sections), "outliers_attenuated": total_outliers, "audit": audit_totals,
+            }
+
+    def get_eval_round_status(self, corridor_id: str, round_id: str) -> dict[str, Any]:
+        """Inspect the lifecycle status of one evaluation round."""
+        return self.store.get_eval_round_status(corridor_id, round_id).to_dict()
+
+    def recover_pending_rounds(
+        self,
+        corridor_id: str | None = None,
+        micro_batch_size: int = 8,
+    ) -> dict[str, Any]:
+        """Re-drive sealed rounds after an interruption; open rounds stay staged.
+
+        Posted totals always reflect the last fully finalized round; partially
+        staged rounds remain invisible to the ledger until they seal.
+        """
+        recovered: list[dict[str, Any]] = []
+        for status in self.store.list_eval_rounds(corridor_id=corridor_id, status="SEALED"):
+            result = self.finalize_eval_round(status.corridor_id, status.round_id, micro_batch_size=micro_batch_size)
+            if result.get("finalized"):
+                recovered.append({
+                    "corridor_id": status.corridor_id, "round_id": status.round_id,
+                    "lock_rev": result.get("lock_rev"),
+                })
+        open_rounds = [
+            {
+                "corridor_id": status.corridor_id, "round_id": status.round_id,
+                "staged_batches": status.staged_batches, "expected_batches": status.expected_batches,
+            }
+            for status in self.store.list_eval_rounds(corridor_id=corridor_id, status="OPEN")
+        ]
+        return {"recovered_rounds": recovered, "open_rounds": open_rounds}
+
+    def build_section_round_statuses(self, corridor_id: str, round_id: str) -> list[SectionRoundStatus]:
+        """Derive per-section round statuses from one corridor evaluation round."""
+        status = self.store.get_eval_round_status(corridor_id, round_id)
+        if status.status == "FINALIZED":
+            return [
+                SectionRoundStatus(section_id=section, round_id=round_id, rule_epoch=status.rule_epoch, finalized=True)
+                for section in status.sections
+            ]
+        sections: set[str] = set()
+        after: str | None = None
+        while True:
+            batch = self.store.fetch_staged_round_batch(corridor_id, round_id, after_batch_id=after)
+            if batch is None:
+                break
+            after = str(batch["batch_id"])
+            for payload in batch["pulses"]:
+                section_id = str(payload.get("section_id", ""))
+                if section_id:
+                    sections.add(section_id)
+        return [
+            SectionRoundStatus(section_id=section, round_id=round_id, rule_epoch=status.rule_epoch, finalized=False)
+            for section in sorted(sections)
+        ]
+
+    def adjudicate_handover_scope(
+        self,
+        zones: Sequence[SupplyZone],
+        weight_sharing_groups: Sequence[Sequence[str]],
+        section_rounds: Mapping[str, SectionRoundStatus] | None = None,
+        corridor_round_refs: Sequence[tuple[str, str]] = (),
+        target_round: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute the system-adjudicated scope of supply zones signable now."""
+        statuses: dict[str, SectionRoundStatus] = dict(section_rounds or {})
+        for corridor_id, round_id in corridor_round_refs:
+            for section_status in self.build_section_round_statuses(corridor_id, round_id):
+                statuses[section_status.section_id] = section_status
+        report = adjudicate_signable_scope(
+            zones=zones,
+            weight_sharing_groups=weight_sharing_groups,
+            section_rounds=statuses,
+            target_round=target_round,
+        )
+        return report.to_dict()
 
     def publish_rule_and_sync(self, rule_snapshot: TractionRuleSnapshot, expected_lock_rev: int) -> CorridorCheckpoint:
         """Publish new traction rule epoch and clear pending accumulators."""

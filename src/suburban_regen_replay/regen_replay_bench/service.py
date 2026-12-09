@@ -178,12 +178,32 @@ def verify_replay_parity(
     )
 
 
-def _stream_reduce_probe(items_count: int, feature_dim: int, batch_size: int, seed: int) -> tuple[float, float, int]:
+def _stream_reduce_probe(
+    items_count: int,
+    feature_dim: int,
+    batch_size: int,
+    seed: int,
+    warmup_items: int = 1024,
+) -> tuple[float, float, int]:
     """Execute bounded-memory streaming reduction and return elapsed, p95, peak bytes."""
     rule, cfg, cutoff_ts = TractionScaleRule(rule_epoch=1), StepScheduleConfig(rule_epoch=1, feature_dim=feature_dim), 1700005000
     anchor_pulses = generate_synthetic_corridor_pulses(min(32, items_count), feature_dim, seed, cutoff_ts=cutoff_ts)
     moments = fit_catenary_moments(anchor_pulses, rule=rule, feature_dim=feature_dim)
     state: AbsorberModelState = init_absorber_state(cfg)
+
+    # Untraced warmup through the identical streaming path: primes interpreter
+    # free lists to steady state so the traced peak below reflects the fixed
+    # O(batch_size) footprint instead of one-time allocator growth.
+    warm_chunk: list[BrakingPulse] = []
+    for pulse in iter_synthetic_corridor_pulses(warmup_items, feature_dim, seed, cutoff_ts=cutoff_ts):
+        warm_chunk.append(pulse)
+        if len(warm_chunk) >= batch_size:
+            state = accumulate_micro_slice(state, scale_pulse_batch(warm_chunk, moments, rule), slice_id="bench_warmup")
+            warm_chunk.clear()
+    if warm_chunk:
+        state = accumulate_micro_slice(state, scale_pulse_batch(warm_chunk, moments, rule), slice_id="bench_warmup_tail")
+        warm_chunk.clear()
+    state = init_absorber_state(cfg)
 
     tracemalloc.start()
     t0 = time.perf_counter()
@@ -219,7 +239,11 @@ def run_streaming_bench(
     batch_size: int = 16,
     seed: int = 42,
 ) -> MemoryBenchReport:
-    """Measure O(N) runtime and O(1) bounded memory growth across two scales."""
+    """Measure O(N) runtime and O(1) bounded memory growth across two scales.
+
+    The probe compares the baseline train count against a 4x train count at an
+    unchanged batch size; peak traced memory must stay within 2x.
+    """
     items_count = max(16, items_count)
     small_count = max(8, items_count // 4)
     _, _, small_peak = _stream_reduce_probe(small_count, feature_dim, batch_size, seed)
@@ -230,5 +254,5 @@ def run_streaming_bench(
         items_count=items_count, batch_size=batch_size, feature_dim=feature_dim,
         elapsed_ms=round(elapsed_ms, 3), throughput_items_per_sec=round(throughput, 1),
         p95_slice_ms=round(p95_ms, 4), peak_traced_bytes=large_peak,
-        small_peak_bytes=small_peak, memory_growth_ratio=round(ratio, 3), linear_bounded=ratio <= 2.5,
+        small_peak_bytes=small_peak, memory_growth_ratio=round(ratio, 3), linear_bounded=ratio <= 2.0,
     )

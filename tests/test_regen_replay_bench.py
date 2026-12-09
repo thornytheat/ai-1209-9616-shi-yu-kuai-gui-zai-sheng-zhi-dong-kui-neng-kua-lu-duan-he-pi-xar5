@@ -72,6 +72,14 @@ class TestRegenReplayBench(unittest.TestCase):
         self.assertLessEqual(report.memory_growth_ratio, 2.5)
         self.assertGreater(report.throughput_items_per_sec, 0.0)
 
+    def test_fourfold_trains_peak_memory_within_twofold(self) -> None:
+        # Batch size stays fixed while train count grows 4x; peak traced
+        # memory of the streaming reducer must remain within 2x.
+        report = run_streaming_bench(items_count=512, feature_dim=4, batch_size=16, seed=42)
+        self.assertEqual(report.items_count, report.batch_size * 32)
+        self.assertTrue(report.linear_bounded)
+        self.assertLessEqual(report.memory_growth_ratio, 2.0)
+
     def test_synthetic_generator_determinism(self) -> None:
         a = generate_synthetic_corridor_pulses(num_items=10, feature_dim=4, seed=9)
         b = generate_synthetic_corridor_pulses(num_items=10, feature_dim=4, seed=9)

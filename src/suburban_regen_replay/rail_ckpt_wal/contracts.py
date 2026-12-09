@@ -108,3 +108,72 @@ class LedgerCommitRecord:
     energy_sum_dec: str
     status: str
     deduplicated: bool = False
+
+
+@dataclass(frozen=True)
+class RoundStageReceipt:
+    """Receipt returned after staging one split batch of an evaluation round."""
+
+    corridor_id: str
+    round_id: str
+    batch_id: str
+    idempotency_key: str
+    rule_epoch: int
+    staged_batches: int
+    expected_batches: int
+    round_status: str
+    payload_digest: str
+    deduplicated: bool = False
+
+    @property
+    def round_sealed(self) -> bool:
+        """Return True when every expected batch of the round has been staged."""
+        return self.round_status in {"SEALED", "FINALIZED"}
+
+
+@dataclass(frozen=True)
+class RoundFinalizeReceipt:
+    """Receipt returned after atomically posting a sealed evaluation round."""
+
+    corridor_id: str
+    round_id: str
+    rule_epoch: int
+    lock_rev: int
+    payload_digest: str
+    active_count: int
+    energy_sum_dec: str
+    status: str
+    deduplicated: bool = False
+
+
+@dataclass(frozen=True)
+class EvalRoundStatus:
+    """Read model describing the lifecycle state of an evaluation round."""
+
+    corridor_id: str
+    round_id: str
+    rule_epoch: int
+    cutoff_ts: int
+    expected_batches: int
+    staged_batches: int
+    status: str
+    lock_rev: int | None
+    sections: tuple[str, ...]
+    created_at: float
+    finalized_at: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the round status to a JSON-ready mapping."""
+        return {
+            "corridor_id": self.corridor_id,
+            "round_id": self.round_id,
+            "rule_epoch": self.rule_epoch,
+            "cutoff_ts": self.cutoff_ts,
+            "expected_batches": self.expected_batches,
+            "staged_batches": self.staged_batches,
+            "status": self.status,
+            "lock_rev": self.lock_rev,
+            "sections": list(self.sections),
+            "created_at": self.created_at,
+            "finalized_at": self.finalized_at,
+        }
